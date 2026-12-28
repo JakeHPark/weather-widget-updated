@@ -40,7 +40,10 @@ Item {
     property bool meteogramModelChanged: main.meteogramModelChanged
 
     property int temperatureYGridCount: 21   // Number of vertical grid Temperature elements
-    property double temperatureIncrementDegrees: 0 // Major Step - How much each Temperature grid element rises by in Degrees
+    property double minimumTemperature: -10
+    property double temperatureStep: 1
+    readonly property double maximumTemperature: minimumTemperature + (temperatureYGridCount - 1) * temperatureStep
+    readonly property double freezingY: Math.max(0, Math.min(imageHeight, temperatureY(0)))
     property double temperatureIncrementPixels: imageHeight / (temperatureYGridCount - 1)  // Major Step - How much each Temperature grid element rises by in Pixels
 
     property int pressureSizeY: 101     // Number of virtual grid Pressure Elements
@@ -49,8 +52,6 @@ Item {
     property int pressureOffsetY: -950 // Move Pressure Graph down by 950
     property double pressureMultiplierY: imageHeight / (pressureSizeY - 1)// Major Step - How much each Pressure grid element rises by in Pixels
     property double topBottomCanvasMargin: (imageHeight / temperatureYGridCount) * 0.5
-
-    property int dataArraySize: 2
 
     property bool textColorLight: ((Kirigami.Theme.textColor.r + Kirigami.Theme.textColor.g + Kirigami.Theme.textColor.b) / 3) > 0.5
     property color gridColor: textColorLight ? Qt.tint(Kirigami.Theme.textColor, '#80000000') : Qt.tint(Kirigami.Theme.textColor, '#80FFFFFF')
@@ -65,7 +66,10 @@ Item {
     property int precipitationHeightMultiplier: 15
     property int precipitationLabelMargin: 8
 
-    property double sampleWidth: imageWidth / (meteogramModel.count - 1)
+    property double sampleWidth: meteogramModel.count > 1 ? imageWidth / (meteogramModel.count - 1) : 0
+
+    onImageWidthChanged: Qt.callLater(buildCurves)
+    onImageHeightChanged: Qt.callLater(buildCurves)
 
     onMeteogramModelChangedChanged: {
         dbgprint2('METEOGRAM changed')
@@ -130,7 +134,7 @@ Item {
                 color: gridColor
             }
             PlasmaComponents.Label {
-                text: UnitUtils.getTemperatureNumberExt(-temperatureIncrementDegrees + (temperatureYGridCount - num), temperatureType)
+                text: UnitUtils.getTemperatureNumberExt(maximumTemperature - num * temperatureStep, temperatureType)
                 height: labelHeight
                 width: labelWidth
                 horizontalAlignment: Text.AlignRight
@@ -363,7 +367,7 @@ Item {
                 font.pointSize: -1
                 width: parent.width
                 anchors.top: parent.top
-                anchors.topMargin: (temperatureYGridCount - (temperature + temperatureIncrementDegrees)) * temperatureIncrementPixels - font.pixelSize * 2.5
+                anchors.topMargin: Math.max(0, Math.min(imageHeight - implicitHeight, temperatureY(temperature) - font.pixelSize * 2.5))
                 anchors.left: verticalLine.left
                 anchors.leftMargin: -8
                 z: 999
@@ -380,7 +384,7 @@ Item {
         z: 1
         id: canvases
         anchors.fill: graphArea
-        anchors.topMargin: 0
+        clip: true
         Canvas {
             id: meteogramCanvasPressure
             anchors.fill: parent
@@ -407,9 +411,8 @@ Item {
 
         Canvas {
             id: meteogramCanvasWarmTemp
-            anchors.top: imageWidth.top
             width: parent.width
-            height: parent.height - temperatureIncrementPixels * (temperatureIncrementDegrees - 1) + 0
+            height: freezingY
 
             onWidthChanged: {
 
@@ -549,65 +552,61 @@ Item {
         var newPathElements = []
         var newPressureElements = []
 
-        if (meteogramModel.count === 0) {
-            return
-        }
+        const oldTemperatureElements = Array.from(temperaturePathWarm.pathElements)
+        const oldPressureElements = Array.from(pressurePath.pathElements)
         for (var i = 0; i < meteogramModel.count; i++) {
             var dataObj = meteogramModel.get(i)
 
-            var rawTempY = temperatureYGridCount - (dataObj.temperature + temperatureIncrementDegrees)
-            var temperatureY = rawTempY * temperatureIncrementPixels
+            var tempY = temperatureY(dataObj.temperature)
             var rawPressY = pressureSizeY - (dataObj.pressureHpa + pressureOffsetY)
             var pressureY = rawPressY * pressureMultiplierY
             if (i === 0) {
-                temperaturePathWarm.startY = temperatureY
-                temperaturePathCold.startY = temperatureY
+                temperaturePathWarm.startY = tempY
+                temperaturePathCold.startY = tempY
                 pressurePath.startY = pressureY
             }
-            newPathElements.push(Qt.createQmlObject('import QtQuick 2.0; PathCurve { x: ' + (i * sampleWidth) + '; y: ' + temperatureY + ' }', graphArea, "dynamicTemperature" + i))
+            newPathElements.push(Qt.createQmlObject('import QtQuick 2.0; PathCurve { x: ' + (i * sampleWidth) + '; y: ' + tempY + ' }', graphArea, "dynamicTemperature" + i))
             newPressureElements.push(Qt.createQmlObject('import QtQuick 2.0; PathCurve { x: ' + (i * sampleWidth) + '; y: ' + pressureY + ' }', graphArea, "dynamicPressure" + i))
         }
         temperaturePathWarm.pathElements = newPathElements
         temperaturePathCold.pathElements = newPathElements
         pressurePath.pathElements = newPressureElements
+        for (const element of oldTemperatureElements.concat(oldPressureElements)) {
+            element.destroy()
+        }
         repaintCanvas()
     }
 
+    function temperatureY(temperature) {
+        return (maximumTemperature - temperature) / temperatureStep * temperatureIncrementPixels
+    }
+
     function processMeteogramData() {
-        for (var i = 0; i <= temperatureYGridCount; i++) {
+        verticalGridModel.clear()
+        for (let i = 0; i < temperatureYGridCount; i++) {
             verticalGridModel.append({ num: i })
         }
 
-        dataArraySize = meteogramModel.count
+        let minValue = Infinity
+        let maxValue = -Infinity
+        for (let i = 0; i < meteogramModel.count; i++) {
+            const value = Number(meteogramModel.get(i).temperature)
+            if (Number.isFinite(value)) {
+                minValue = Math.min(minValue, value)
+                maxValue = Math.max(maxValue, value)
+            }
+        }
 
-        if (dataArraySize === 0) {
-            dbgprint('model is empty -> clearing canvas and exiting')
-            clearCanvas()
+        if (!Number.isFinite(minValue)) {
+            minimumTemperature = -10
+            temperatureStep = 1
             return
         }
 
-        var minValue = null
-        var maxValue = null
-
-        for (i = 0; i < dataArraySize; i++) {
-            var obj = meteogramModel.get(i)
-            var value = obj.temperature
-            if (minValue === null) {
-                minValue = value
-                maxValue = value
-                continue
-            }
-            if (value < minValue) {
-                minValue = value
-            }
-            if (value > maxValue) {
-                maxValue = value
-            }
-        }
-
-        var mid = (maxValue - minValue) / 2 + minValue
-        var halfSize = temperatureYGridCount / 2
-
-        temperatureIncrementDegrees = Math.round(- (mid - halfSize))
+        const intervals = temperatureYGridCount - 1
+        const spread = maxValue - minValue
+        // Leave at least 2°C of padding on each side before rounding the bounds.
+        temperatureStep = Math.max(1, Math.ceil((spread + 4) / intervals))
+        minimumTemperature = Math.floor(minValue - (intervals * temperatureStep - spread) / 2)
     }
 }
